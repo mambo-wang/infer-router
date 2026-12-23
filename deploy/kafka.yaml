@@ -1,0 +1,56 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka
+  namespace: par-test
+  labels: {app: kafka}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: kafka}
+  template:
+    metadata:
+      labels: {app: kafka}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: linseer}
+      hostNetwork: true
+      initContainers:
+      - name: chown-data
+        image: 172.53.200.66:30003/ai/kafka:3.9.0
+        command: [/bin/sh, -c, 'chown -R 1000:1000 /var/lib/kafka/data']
+        securityContext: {runAsUser: 0}
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/kafka/data}
+      containers:
+      - name: kafka
+        image: 172.53.200.66:30003/ai/kafka:3.9.0
+        args: [/etc/kafka/docker/run]
+        env:
+        - {name: KAFKA_NODE_ID, value: "1"}
+        - {name: KAFKA_PROCESS_ROLES, value: "broker,controller"}
+        - {name: KAFKA_LISTENERS, value: "PLAINTEXT://0.0.0.0:9092,CONTROLLER://172.53.200.66:9093"}
+        - {name: KAFKA_ADVERTISED_LISTENERS, value: "PLAINTEXT://172.53.200.66:9092"}
+        - {name: KAFKA_CONTROLLER_LISTENER_NAMES, value: "CONTROLLER"}
+        - {name: KAFKA_CONTROLLER_QUORUM_VOTERS, value: "1@172.53.200.66:9093"}
+        - {name: KAFKA_LISTENER_SECURITY_PROTOCOL_MAP, value: "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"}
+        - {name: KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR, value: "1"}
+        - {name: KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR, value: "1"}
+        - {name: KAFKA_TRANSACTION_STATE_LOG_MIN_ISR, value: "1"}
+        - {name: KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS, value: "0"}
+        - {name: KAFKA_AUTO_CREATE_TOPICS_ENABLE, value: "true"}
+        - {name: KAFKA_NUM_PARTITIONS, value: "1"}
+        # retention: keep events 24h for replay; single partition keeps per-instance order
+        - {name: KAFKA_LOG_RETENTION_HOURS, value: "24"}
+        - {name: KAFKA_LOG_DIRS, value: "/var/lib/kafka/data"}
+        ports:
+        - {containerPort: 9092, name: plaintext}
+        - {containerPort: 9093, name: controller}
+        volumeMounts:
+        - {name: data, mountPath: /var/lib/kafka/data}
+        readinessProbe:
+          tcpSocket: {port: 9092}
+          initialDelaySeconds: 15
+          periodSeconds: 10
+      volumes:
+      - name: data
+        hostPath: {path: /var/lib/kafka-par-test, type: DirectoryOrCreate}

@@ -466,12 +466,43 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["tap", "kafka"], default="tap",
+                    help="L1/L2 data plane: tap proxy (41121) or Kafka topic")
+    ap.add_argument("--kafka-bootstrap", default="172.53.200.66:9092")
+    ap.add_argument("--kafka-topic", default="lmcache-cache-events")
+    ap.add_argument("--kafka-group", default=None,
+                    help="consumer group; default infer-router-<hostname> so "
+                         "each router replica gets the full stream")
+    args = ap.parse_args()
+    if args.kafka_group is None:
+        import os
+        import socket
+        # hostNetwork pods share the node hostname; prefer POD_NAME when set
+        ident = os.environ.get("POD_NAME") or socket.gethostname()
+        args.kafka_group = f"infer-router-{ident}"
+
     refresh_instance_map()
     _consumer = KVEventConsumer(REPLICAS)
     _consumer.start()
-    start_tap(on_events=lambda payload: [
-        _l12.apply_batch(b) for b in payload.get("batches", [])
-    ])
+
+    if args.mode == "kafka":
+        from kafka_events_consumer import KafkaEventsConsumer
+        _kafka = KafkaEventsConsumer(
+            bootstrap_servers=args.kafka_bootstrap,
+            on_batch=_l12.apply_batch,
+            topic=args.kafka_topic,
+            group_id=args.kafka_group,
+        )
+        _kafka.start()
+        print(f"[router] L1/L2 via Kafka topic {args.kafka_topic!r}")
+    else:
+        start_tap(on_events=lambda payload: [
+            _l12.apply_batch(b) for b in payload.get("batches", [])
+        ])
+
     server = ThreadingHTTPServer(("0.0.0.0", 41120), Handler)
-    print("[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, tap mode)")
+    print(f"[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, {args.mode} mode)")
     server.serve_forever()

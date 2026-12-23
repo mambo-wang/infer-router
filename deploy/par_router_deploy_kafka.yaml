@@ -1,0 +1,54 @@
+# Router Deployment (Kafka mode): N replicas, each consumes the full event
+# stream in its own consumer group; scale freely, no tap proxy needed.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: par-router
+  namespace: par-test
+  labels: {app: par-router}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: par-router}
+  template:
+    metadata:
+      labels: {app: par-router}
+    spec:
+      # one router per node (hostNetwork port 41120); spread across prepared
+      # nodes only (router code + kafka-libs hostPaths must exist)
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+            - matchExpressions:
+              - key: kubernetes.io/hostname
+                operator: In
+                values: [linseer, t4-98]
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels: {app: par-router}
+            topologyKey: kubernetes.io/hostname
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      containers:
+      - name: router
+        image: 172.53.200.66:30003/library/vllm-lmcache:0.31.0-cu13-lmc054-mc0314-router-lmc057v2
+        command: ["python3", "/app/par_router.py", "--mode", "kafka"]
+        env:
+        - {name: HF_HUB_OFFLINE, value: "1"}
+        - {name: PYTHONPATH, value: /opt/kafka-libs:/app}
+        - name: POD_NAME
+          valueFrom: {fieldRef: {fieldPath: metadata.name}}
+        imagePullPolicy: IfNotPresent
+        volumeMounts:
+        - {name: kafka-libs, mountPath: /opt/kafka-libs, readOnly: true}
+        - {name: router-code, mountPath: /app, readOnly: true}
+        - {name: local-models, mountPath: /home/linseer/offline/model, readOnly: true}
+      volumes:
+      - name: kafka-libs
+        hostPath: {path: /home/linseer/kafka-libs, type: Directory}
+      - name: router-code
+        hostPath: {path: /var/lib/gpustack/par-router, type: Directory}
+      - name: local-models
+        hostPath: {path: /home/linseer/offline/model, type: Directory}

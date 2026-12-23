@@ -1,0 +1,33 @@
+# Router pod, Kafka mode: consumes lmcache-cache-events topic directly.
+# No tap proxy; PYTHONPATH picks up confluent-kafka from the hostPath.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: par-router
+  namespace: par-test
+  labels: {app: par-router}
+spec:
+  nodeSelector: {kubernetes.io/hostname: linseer}
+  hostNetwork: true
+  dnsPolicy: ClusterFirstWithHostNet
+  containers:
+  - name: router
+    image: 172.53.200.66:30003/library/vllm-lmcache:0.31.0-cu13-lmc054-mc0314-router-lmc057v2
+    command: ["python3", "/app/par_router.py", "--mode", "kafka"]
+    env:
+    - {name: HF_HUB_OFFLINE, value: "1"}
+    - {name: PYTHONPATH, value: /opt/kafka-libs:/app}
+    ports:
+    - {containerPort: 41120}
+    volumeMounts:
+    - {name: kafka-libs, mountPath: /opt/kafka-libs, readOnly: true}
+    - {name: router-code, mountPath: /app, readOnly: true}
+    - {name: local-models, mountPath: /home/linseer/offline/model, readOnly: true}
+    imagePullPolicy: IfNotPresent
+  volumes:
+  - name: kafka-libs
+    hostPath: {path: /home/linseer/kafka-libs, type: Directory}
+  - name: router-code
+    hostPath: {path: /var/lib/gpustack/par-router, type: Directory}
+  - name: local-models
+    hostPath: {path: /home/linseer/offline/model, type: Directory}
