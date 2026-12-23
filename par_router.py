@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Prefix-aware router for LMCache par-test (L0 + L1 + L2, tap-proxy mode).
+"""Prefix-aware router for LMCache par-test (L0 + L1 + L2, Kafka mode).
 
 Two data planes:
   - L0 (GPU HBM): vLLM KVEvent stream (ZMQ PUB) -> block prefix trie per replica.
-  - L1/L2: local index fed by tapping the server->coordinator event stream
-    (POST /events arrives at the tap port 41121, is parsed, then forwarded
-    to the real coordinator). Routing fast path reads the local index with
-    zero RPC; cold start (empty index) falls back to directory lookup.
+  - L1/L2: local index fed by consuming the lmcache-cache-events Kafka topic
+    (the same stream the coordinator consumes, in an independent consumer
+    group). Routing fast path reads the local index with zero RPC; cold start
+    (empty index) falls back to directory lookup.
 
 Score: L0_blocks * 4 + L1_chunks * 2 + L2_chunks * 1.
 """
@@ -20,7 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import msgspec
 import zmq
 
-from tap_proxy import start_tap
+from kafka_events_consumer import KafkaEventsConsumer
 from vllm.distributed.kv_events import (
     AllBlocksCleared,
     BlockStored,
@@ -28,7 +28,6 @@ from vllm.distributed.kv_events import (
 )
 
 COORDINATOR_URL = "http://172.53.200.66:41100"
-TAP_LISTEN_PORT = 41121  # servers POST /events here; we forward to COORDINATOR_URL
 MODEL_NAME = "/home/linseer/offline/model/Qwen2.5-3B-Instruct"
 
 # replica -> vllm endpoint + kv-event zmq endpoint + lmcache instance_id
@@ -185,7 +184,7 @@ class KVEventConsumer:
 
 
 # ---------------------------------------------------------------------------
-# L1/L2 local index, fed by tapping server -> coordinator /events traffic.
+# L1/L2 local index, fed by the lmcache-cache-events Kafka topic.
 # ---------------------------------------------------------------------------
 
 class L12Index:
@@ -403,7 +402,7 @@ def http_post(url, body, timeout=10):
 
 
 # ---------------------------------------------------------------------------
-# HTTP handlers: router entry (41120); tap proxy lives in tap_proxy.py (41121)
+# HTTP handlers: router entry (41120)
 # ---------------------------------------------------------------------------
 
 class Handler(BaseHTTPRequestHandler):
@@ -469,12 +468,10 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=["tap", "kafka"], default="tap",
-                    help="L1/L2 data plane: tap proxy (41121) or Kafka topic")
     ap.add_argument("--kafka-bootstrap", default="172.53.200.66:9092")
     ap.add_argument("--kafka-topic", default="lmcache-cache-events")
     ap.add_argument("--kafka-group", default=None,
-                    help="consumer group; default infer-router-<hostname> so "
+                    help="consumer group; default infer-router-<POD_NAME> so "
                          "each router replica gets the full stream")
     args = ap.parse_args()
     if args.kafka_group is None:
@@ -488,21 +485,15 @@ if __name__ == "__main__":
     _consumer = KVEventConsumer(REPLICAS)
     _consumer.start()
 
-    if args.mode == "kafka":
-        from kafka_events_consumer import KafkaEventsConsumer
-        _kafka = KafkaEventsConsumer(
-            bootstrap_servers=args.kafka_bootstrap,
-            on_batch=_l12.apply_batch,
-            topic=args.kafka_topic,
-            group_id=args.kafka_group,
-        )
-        _kafka.start()
-        print(f"[router] L1/L2 via Kafka topic {args.kafka_topic!r}")
-    else:
-        start_tap(on_events=lambda payload: [
-            _l12.apply_batch(b) for b in payload.get("batches", [])
-        ])
+    _kafka = KafkaEventsConsumer(
+        bootstrap_servers=args.kafka_bootstrap,
+        on_batch=_l12.apply_batch,
+        topic=args.kafka_topic,
+        group_id=args.kafka_group,
+    )
+    _kafka.start()
+    print(f"[router] L1/L2 via Kafka topic {args.kafka_topic!r}")
 
     server = ThreadingHTTPServer(("0.0.0.0", 41120), Handler)
-    print(f"[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, {args.mode} mode)")
+    print("[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, kafka mode)")
     server.serve_forever()
