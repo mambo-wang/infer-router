@@ -24,11 +24,16 @@ back to round-robin.
 1. **L0**: each vLLM replica publishes KV cache events (ZMQ). The router
    subscribes, typed-decodes `KVEventBatch` (msgspec), and maintains a block
    prefix trie per replica.
-2. **L1/L2 (Kafka)**: LMCache servers publish cache events to a Kafka topic
-   (`--coordinator-event-transport kafka`); the coordinator and every router
-   replica consume the same topic in **independent consumer groups**, so N
-   router replicas each hold a full local index and make identical routing
-   decisions. No shared state, scale freely.
+2. **L1/L2**, selected by `--mode`:
+   - `coordinator` (default): the router POSTs `/directory/lookup` to the
+     coordinator on every request. Always fresh, one RPC per request, no
+     Kafka dependency.
+   - `kafka`: LMCache servers publish cache events to a Kafka topic
+     (`--coordinator-event-transport kafka`); the coordinator and every router
+     replica consume the same topic in **independent consumer groups**, so N
+     router replicas each hold a full local index and make identical routing
+     decisions. No shared state, scale freely. Cold start (empty index) falls
+     back to coordinator lookup.
 
 Chunk hashes are byte-identical to what servers store because the router
 reuses LMCache's own `TokenHasher` (blake3 rolling prefix chain, 256-token
@@ -88,8 +93,10 @@ Key prefix-awareness flags (see `deploy/par_manifest_kafka.yaml`):
   still points at the real coordinator for registration/lookup),
   `--instance-id <fixed-id>`, `--coordinator-event-reporting`
 - coordinator: `--event-transport kafka --kafka-bootstrap-servers <broker>:9092`
-- router: `--mode kafka` (consumer group defaults to
-  `infer-router-<POD_NAME>`, so every replica gets the full stream)
+- router: `--mode kafka` for the local-index data plane; omit it (or
+  `--mode coordinator`) for per-request POST lookup. In kafka mode the
+  consumer group defaults to `infer-router-<POD_NAME>`, so every replica
+  gets the full stream.
 - server/coordinator/router pods need `confluent-kafka` on `PYTHONPATH`
   (mounted from a hostPath; the wheel bundles librdkafka, no system deps)
 

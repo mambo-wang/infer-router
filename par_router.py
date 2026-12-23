@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Prefix-aware router for LMCache par-test (L0 + L1 + L2, Kafka mode).
+"""Prefix-aware router for LMCache par-test (L0 + L1 + L2).
 
 Two data planes:
   - L0 (GPU HBM): vLLM KVEvent stream (ZMQ PUB) -> block prefix trie per replica.
-  - L1/L2: local index fed by consuming the lmcache-cache-events Kafka topic
-    (the same stream the coordinator consumes, in an independent consumer
-    group). Routing fast path reads the local index with zero RPC; cold start
-    (empty index) falls back to directory lookup.
+  - L1/L2, selected by --mode:
+    * coordinator (default): POST /directory/lookup to the coordinator on
+      every request (pull mode; always fresh, one RPC per request).
+    * kafka: local index fed by consuming the lmcache-cache-events Kafka
+      topic (the same stream the coordinator consumes, in an independent
+      consumer group). Routing fast path reads the local index with zero
+      RPC; cold start (empty index) falls back to directory lookup.
 
 Score: L0_blocks * 4 + L1_chunks * 2 + L2_chunks * 1.
 """
@@ -468,6 +471,11 @@ if __name__ == "__main__":
     import argparse
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--mode", choices=["coordinator", "kafka"],
+                    default="coordinator",
+                    help="L1/L2 data plane: 'coordinator' = POST lookup per "
+                         "request (pull), 'kafka' = local index from the "
+                         "cache-events topic (push)")
     ap.add_argument("--kafka-bootstrap", default="172.53.200.66:9092")
     ap.add_argument("--kafka-topic", default="lmcache-cache-events")
     ap.add_argument("--kafka-group", default=None,
@@ -485,15 +493,18 @@ if __name__ == "__main__":
     _consumer = KVEventConsumer(REPLICAS)
     _consumer.start()
 
-    _kafka = KafkaEventsConsumer(
-        bootstrap_servers=args.kafka_bootstrap,
-        on_batch=_l12.apply_batch,
-        topic=args.kafka_topic,
-        group_id=args.kafka_group,
-    )
-    _kafka.start()
-    print(f"[router] L1/L2 via Kafka topic {args.kafka_topic!r}")
+    if args.mode == "kafka":
+        _kafka = KafkaEventsConsumer(
+            bootstrap_servers=args.kafka_bootstrap,
+            on_batch=_l12.apply_batch,
+            topic=args.kafka_topic,
+            group_id=args.kafka_group,
+        )
+        _kafka.start()
+        print(f"[router] L1/L2 via Kafka topic {args.kafka_topic!r}")
+    else:
+        print("[router] L1/L2 via coordinator directory lookup (POST per request)")
 
     server = ThreadingHTTPServer(("0.0.0.0", 41120), Handler)
-    print("[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, kafka mode)")
+    print(f"[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, {args.mode} mode)")
     server.serve_forever()
