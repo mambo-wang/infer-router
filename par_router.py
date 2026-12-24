@@ -20,6 +20,7 @@ Score: L0_blocks * 4 + L1_chunks * 2 + L2_chunks * 1.
 """
 import json
 import threading
+import time
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -159,9 +160,25 @@ class L0Index:
         self.evictions_applied = 0
         self.evictions_unknown = 0
 
-    def insert_prefix(self, blocks, block_hashes=None):
+    def insert_prefix(self, blocks, block_hashes=None, parent_hash=None):
+        """Insert a block chain, extending from the parent's node when given.
+
+        vLLM links each stored range to the block before it via
+        ``parent_block_hash``. Ranges that start mid-request (prefix-cache
+        hits skip the cached head) extend the chain from the parent's trie
+        node; ranges with no parent start at the root. A parent missing from
+        the side table means its store event was lost or predates this
+        router; dropping the range keeps every trie path contiguous from
+        token 0 instead of planting a misaligned sub-chain.
+        """
         with self._lock:
-            node = self.root
+            if parent_hash is not None:
+                entry = self._hash_to_node.get(parent_hash)
+                if entry is None:
+                    return  # parent unknown: chain would be misaligned
+                node = entry[0]
+            else:
+                node = self.root
             for i, blk in enumerate(blocks):
                 node = node.children.setdefault(blk, _TrieNode())
                 node.count += 1
@@ -233,7 +250,6 @@ class KVEventConsumer:
     def __init__(self, replicas):
         self.replicas = replicas
         self.indexes = {r: L0Index() for r in replicas}
-        self._sessions = {r: {} for r in replicas}  # session_id -> [tokens]
         self._last_seq = {r: None for r in replicas}
         self._replaying = {r: False for r in replicas}
         self._running = True
@@ -279,7 +295,16 @@ class KVEventConsumer:
     def _handle_batch(self, replica, batch, seq):
         last = self._last_seq[replica]
         if last is None:
-            pass  # first batch after (re)connect: accept as-is
+            # First batch after (re)start: the publisher's replay buffer may
+            # hold earlier stores (e.g. the chat-template blocks every
+            # request's parent hash points at). Rebuild from the buffer so
+            # parent-linked chains can be extended; fall back to accepting
+            # this batch as-is when no replay endpoint exists.
+            print(f"[kvevents] {replica}: first batch seq={seq}; replaying history")
+            self._recover(replica, 0)
+            self._last_seq[replica] = seq
+            self._apply_events(replica, batch.events)
+            return
         elif seq < last:
             # Engine restarted: its sequence reset to zero. The old index is
             # invalid (new process, new hashes); start fresh instead of
@@ -287,7 +312,6 @@ class KVEventConsumer:
             print(f"[kvevents] {replica}: engine restart detected "
                   f"(seq {last}->{seq}); resetting index")
             self.indexes[replica].clear()
-            self._sessions[replica].clear()
             self._last_seq[replica] = None
             self._apply_events(replica, batch.events)
             self._last_seq[replica] = seq
@@ -302,25 +326,27 @@ class KVEventConsumer:
 
     def _apply_events(self, replica, events):
         idx = self.indexes[replica]
-        sess = self._sessions[replica]
         for ev in events:
             if isinstance(ev, BlockStored):
-                sid = ev.session_id or "_"
+                # Only GPU (vLLM block) events build the L0 trie. CPU events
+                # come from the LMCache connector with chunk-sized blocks
+                # (256 tokens) in a different hash space; inserting them would
+                # corrupt the block-16 trie.
+                if getattr(ev, "medium", None) not in (None, "GPU"):
+                    continue
                 toks = ev.token_ids or []
-                buf = sess.setdefault(sid, [])
-                buf.extend(toks)
                 bs = ev.block_size or BLOCK_SIZE
-                n = len(buf) // bs
-                if n > 0:
-                    blocks = [tuple(buf[i * bs:(i + 1) * bs]) for i in range(n)]
-                    hashes = ev.block_hashes[:n] if ev.block_hashes else None
-                    idx.insert_prefix(blocks, hashes)
-                    sess[sid] = buf[n * bs:]
+                n = len(toks) // bs
+                if n == 0:
+                    continue
+                blocks = [tuple(toks[i * bs:(i + 1) * bs]) for i in range(n)]
+                hashes = ev.block_hashes[:n] if ev.block_hashes else None
+                idx.insert_prefix(blocks, hashes,
+                                  parent_hash=getattr(ev, "parent_block_hash", None))
             elif isinstance(ev, BlockRemoved):
                 idx.remove_by_hashes(ev.block_hashes or [])
             elif isinstance(ev, AllBlocksCleared):
                 idx.clear()
-                sess.clear()
 
     def _recover(self, replica, from_seq):
         """Recover after a PUB gap: replay via ROUTER, else reset the index."""
@@ -329,7 +355,6 @@ class KVEventConsumer:
         if replay_ep is None:
             print(f"[kvevents] {replica}: no replay endpoint; resetting index")
             self.indexes[replica].clear()
-            self._sessions[replica].clear()
             self._last_seq[replica] = None
             return
         self._replaying[replica] = True
@@ -341,17 +366,27 @@ class KVEventConsumer:
             # first reply. The empty delimiter frame is required so the ROUTER
             # sees [identity, "", seq] (3 frames) as it expects.
             sock = ctx.socket(zmq.DEALER)
-            sock.setsockopt(zmq.IDENTITY, f"router-{replica}".encode())
+            # Unique identity per recovery attempt: the publisher's ROUTER
+            # keeps a pipe per identity, and a reused identity after an
+            # unclean close can route replies into a dead pipe.
+            sock.setsockopt(
+                zmq.IDENTITY,
+                f"router-{replica}-{time.monotonic_ns()}".encode(),
+            )
             sock.setsockopt(zmq.RCVTIMEO, 5000)
             sock.setsockopt(zmq.SNDTIMEO, 5000)
             sock.setsockopt(zmq.LINGER, 0)
             sock.connect(replay_ep)
+            # ZMQ connects asynchronously; sending before the TCP+ZMTP
+            # handshake completes queues the request but the ROUTER may see
+            # it only after its poll interval. Give the connection a moment
+            # so the replay request is not lost in the connect window.
+            time.sleep(1.0)
             sock.send(b"", zmq.SNDMORE)
             sock.send(from_seq.to_bytes(8, "big"))
             # Reset before applying replayed history: the replay stream
             # re-sends every batch since from_seq, including its stores.
             self.indexes[replica].clear()
-            self._sessions[replica].clear()
             applied = 0
             while applied < _MAX_REPLAY_BATCHES:
                 try:
@@ -378,7 +413,6 @@ class KVEventConsumer:
         except Exception as e:
             print(f"[kvevents] {replica}: replay failed ({e}); index reset")
             self.indexes[replica].clear()
-            self._sessions[replica].clear()
             self._last_seq[replica] = None
         finally:
             if sock is not None:
@@ -656,6 +690,10 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             self._send(400, b'{"error":"invalid json"}')
             return
+
+        # vLLM links stored ranges via parent_block_hash; the router relies
+        # on those links (plus a full-history replay on first batch) to keep
+        # the L0 trie aligned, so no request-level opt-in is needed here.
 
         try:
             tok = get_tokenizer()
