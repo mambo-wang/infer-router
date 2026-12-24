@@ -228,7 +228,7 @@ spec:
         - --kv-transfer-config
         - '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"tcp://172.53.200.66","lmcache.mp.port":41101,"lmcache.mp.mp_transfer_mode":"auto"}}'
         - --kv-events-config
-        - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41115"}'
+        - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41115","replay_endpoint":"tcp://*:41117"}'
         - --host
         - 172.53.200.66
         - --port
@@ -275,7 +275,7 @@ spec:
         - --kv-transfer-config
         - '{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"tcp://172.53.3.98","lmcache.mp.port":41104,"lmcache.mp.mp_transfer_mode":"auto"}}'
         - --kv-events-config
-        - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41116"}'
+        - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41116","replay_endpoint":"tcp://*:41118"}'
         - --host
         - 172.53.3.98
         - --port

@@ -2,6 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """Prefix-aware router for LMCache par-test (L0 + L1 + L2).
 
+Endpoints come from a config file (--config, or the INFER_ROUTER_CONFIG env
+var; YAML or JSON — see router.example.yaml) or the built-in par-test
+defaults below.
+
 Two data planes:
   - L0 (GPU HBM): vLLM KVEvent stream (ZMQ PUB) -> block prefix trie per replica.
   - L1/L2, selected by --mode:
@@ -26,10 +30,14 @@ import zmq
 from kafka_events_consumer import KafkaEventsConsumer
 from vllm.distributed.kv_events import (
     AllBlocksCleared,
+    BlockRemoved,
     BlockStored,
     KVEventBatch,
 )
 
+# Built-in defaults: the 2-node par-test fleet. Override everything via
+# --config <file> (YAML or JSON) or INFER_ROUTER_CONFIG=<file>; see
+# router.example.yaml for the full schema.
 COORDINATOR_URL = "http://172.53.200.66:41100"
 MODEL_NAME = "/home/linseer/offline/model/Qwen2.5-3B-Instruct"
 
@@ -39,17 +47,63 @@ REPLICAS = {
         "vllm": "http://172.53.200.66:41110",
         "ip": "172.53.200.66",
         "kvevents": "tcp://172.53.200.66:41115",
+        "kvevents_replay": "tcp://172.53.200.66:41117",
         "instance": "par-server-a",
     },
     "b": {
         "vllm": "http://172.53.3.98:41111",
         "ip": "172.53.3.98",
         "kvevents": "tcp://172.53.3.98:41116",
+        "kvevents_replay": "tcp://172.53.3.98:41118",
         "instance": "par-server-b",
     },
 }
 
 BLOCK_SIZE = 16
+LISTEN_PORT = 41120
+
+
+def load_config(path):
+    """Load a router config file (YAML or JSON) and apply it to globals.
+
+    Keys (all optional): coordinator_url, model_name, listen_port,
+    block_size, replicas (same shape as the REPLICAS dict above).
+
+    Raises:
+        FileNotFoundError / ValueError: unreadable file or bad extension.
+    """
+    import os
+    ext = os.path.splitext(path)[1].lower()
+    with open(path, "r", encoding="utf-8") as f:
+        if ext in (".yaml", ".yml"):
+            import yaml
+            cfg = yaml.safe_load(f) or {}
+        elif ext == ".json":
+            cfg = json.load(f)
+        else:
+            raise ValueError(f"unsupported config extension: {ext}")
+    if not isinstance(cfg, dict):
+        raise ValueError("config root must be a mapping")
+
+    global COORDINATOR_URL, MODEL_NAME, BLOCK_SIZE, LISTEN_PORT, REPLICAS
+    if "coordinator_url" in cfg:
+        COORDINATOR_URL = cfg["coordinator_url"]
+    if "model_name" in cfg:
+        MODEL_NAME = cfg["model_name"]
+    if "listen_port" in cfg:
+        LISTEN_PORT = int(cfg["listen_port"])
+    if "block_size" in cfg:
+        BLOCK_SIZE = int(cfg["block_size"])
+    if "replicas" in cfg:
+        reps = cfg["replicas"]
+        if not isinstance(reps, dict) or not reps:
+            raise ValueError("config 'replicas' must be a non-empty mapping")
+        for name, rc in reps.items():
+            for field in ("vllm", "ip", "kvevents", "instance"):
+                if field not in rc:
+                    raise ValueError(f"replica {name!r} missing field {field!r}")
+        REPLICAS = {name: dict(rc) for name, rc in reps.items()}
+    return cfg
 
 _instance_map = {}
 _instance_lock = threading.Lock()
@@ -85,21 +139,61 @@ class _TrieNode:
 
 
 class L0Index:
-    """Prefix trie over block-aligned token tuples."""
+    """Prefix trie over block-aligned token tuples.
+
+    Eviction tracking: a side table maps each vLLM block hash to the trie
+    node it last landed on. BlockStored records the mapping; BlockRemoved
+    looks it up and decrements the node, so the trie tracks real evictions
+    instead of growing monotonically. Hashes are only ever compared against
+    other hashes from the same engine incarnation, so per-process hash
+    seeds are irrelevant.
+    """
 
     def __init__(self):
         self.root = _TrieNode()
         self._lock = threading.Lock()
+        self._hash_to_node = {}  # vllm block hash -> (node, block tuple)
+        self.evictions_applied = 0
+        self.evictions_unknown = 0
 
-    def insert_prefix(self, blocks):
-        node = self.root
-        for blk in blocks:
-            node = node.children.setdefault(blk, _TrieNode())
-            node.count += 1
+    def insert_prefix(self, blocks, block_hashes=None):
+        with self._lock:
+            node = self.root
+            for i, blk in enumerate(blocks):
+                node = node.children.setdefault(blk, _TrieNode())
+                node.count += 1
+                if block_hashes is not None and i < len(block_hashes):
+                    self._hash_to_node[block_hashes[i]] = (node, blk)
+
+    def remove_by_hashes(self, block_hashes):
+        """Apply BlockRemoved hashes: decrement mapped nodes.
+
+        A hash with no mapping means the store event predates this router
+        (or was lost); counted separately for diagnostics.
+        """
+        with self._lock:
+            for h in block_hashes:
+                entry = self._hash_to_node.pop(h, None)
+                if entry is None:
+                    self.evictions_unknown += 1
+                    continue
+                node, _blk = entry
+                if node.count > 0:
+                    node.count -= 1
+                self.evictions_applied += 1
 
     def clear(self):
         with self._lock:
             self.root = _TrieNode()
+            self._hash_to_node.clear()
+
+    def stats(self):
+        with self._lock:
+            return {
+                "hash_mappings": len(self._hash_to_node),
+                "evictions_applied": self.evictions_applied,
+                "evictions_unknown": self.evictions_unknown,
+            }
 
     def count_hits(self, token_ids, block_size):
         n_blocks = len(token_ids) // block_size
@@ -118,12 +212,27 @@ class L0Index:
 
 
 class KVEventConsumer:
-    """Subscribe to every replica's KVEvent ZMQ stream and update its L0Index."""
+    """Subscribe to every replica's KVEvent ZMQ stream and update its L0Index.
+
+    Reliability: each published frame carries an 8-byte big-endian sequence
+    number. A gap means batches were lost (PUB is fire-and-forget); the
+    consumer then replays from the publisher's ROUTER socket when one is
+    configured, or resets the replica's index otherwise. This keeps the
+    index self-healing instead of silently drifting.
+
+    Eviction: BlockRemoved carries only block hashes; a side table in
+    L0Index maps each hash (seen in BlockStored) to its trie node, so
+    removals decrement the exact node. Hashes only ever compare against
+    hashes from the same engine incarnation, so per-process hash seeds
+    are irrelevant.
+    """
 
     def __init__(self, replicas):
         self.replicas = replicas
         self.indexes = {r: L0Index() for r in replicas}
         self._sessions = {r: {} for r in replicas}  # session_id -> [tokens]
+        self._last_seq = {r: None for r in replicas}
+        self._replaying = {r: False for r in replicas}
         self._running = True
 
     def start(self):
@@ -153,20 +262,31 @@ class KVEventConsumer:
                             continue
                         if len(frames) < 3:
                             continue
+                        seq = int.from_bytes(frames[1], "big")
                         payload = frames[2]
                         try:
                             batch = dec.decode(payload)
                         except Exception as e:
                             print(f"[kvevents] decode error: {e}")
                             continue
-                        self._handle_batch(r, batch)
+                        self._handle_batch(r, batch, seq)
             except Exception as e:
                 print(f"[kvevents] loop error: {e}")
 
-    def _handle_batch(self, replica, batch):
+    def _handle_batch(self, replica, batch, seq):
+        last = self._last_seq[replica]
+        if last is not None and seq != last + 1 and not self._replaying[replica]:
+            print(f"[kvevents] {replica}: seq gap {last}->{seq} "
+                  f"({seq - last - 1} batches lost)")
+            self._recover(replica, last + 1)
+            return
+        self._last_seq[replica] = seq
+        self._apply_events(replica, batch.events)
+
+    def _apply_events(self, replica, events):
         idx = self.indexes[replica]
         sess = self._sessions[replica]
-        for ev in batch.events:
+        for ev in events:
             if isinstance(ev, BlockStored):
                 sid = ev.session_id or "_"
                 toks = ev.token_ids or []
@@ -176,11 +296,68 @@ class KVEventConsumer:
                 n = len(buf) // bs
                 if n > 0:
                     blocks = [tuple(buf[i * bs:(i + 1) * bs]) for i in range(n)]
-                    idx.insert_prefix(blocks)
+                    hashes = ev.block_hashes[:n] if ev.block_hashes else None
+                    idx.insert_prefix(blocks, hashes)
                     sess[sid] = buf[n * bs:]
+            elif isinstance(ev, BlockRemoved):
+                idx.remove_by_hashes(ev.block_hashes or [])
             elif isinstance(ev, AllBlocksCleared):
                 idx.clear()
                 sess.clear()
+
+    def _recover(self, replica, from_seq):
+        """Recover after a PUB gap: replay via ROUTER, else reset the index."""
+        cfg = self.replicas[replica]
+        replay_ep = cfg.get("kvevents_replay")
+        if replay_ep is None:
+            print(f"[kvevents] {replica}: no replay endpoint; resetting index")
+            self.indexes[replica].clear()
+            self._sessions[replica].clear()
+            self._last_seq[replica] = None
+            return
+        self._replaying[replica] = True
+        req = None
+        try:
+            ctx = zmq.Context.instance()
+            req = ctx.socket(zmq.REQ)
+            req.setsockopt(zmq.RCVTIMEO, 5000)
+            req.setsockopt(zmq.LINGER, 0)
+            req.connect(replay_ep)
+            req.send(from_seq.to_bytes(8, "big"))
+            # Reset before applying replayed history: the replay stream
+            # re-sends every batch since from_seq, including its stores.
+            self.indexes[replica].clear()
+            self._sessions[replica].clear()
+            while True:
+                try:
+                    frames = req.recv_multipart()
+                except zmq.Again:
+                    print(f"[kvevents] {replica}: replay timed out; index reset")
+                    self._last_seq[replica] = None
+                    return
+                if len(frames) < 3:
+                    continue
+                seq_bytes, payload = frames[-2], frames[-1]
+                if int.from_bytes(seq_bytes, "big", signed=True) == -1:
+                    break  # END_SEQ marker from the publisher
+                seq = int.from_bytes(seq_bytes, "big")
+                try:
+                    batch = msgspec.msgpack.Decoder(KVEventBatch).decode(payload)
+                except Exception as e:
+                    print(f"[kvevents] replay decode error: {e}")
+                    continue
+                self._last_seq[replica] = seq
+                self._apply_events(replica, batch.events)
+            print(f"[kvevents] {replica}: replay complete")
+        except Exception as e:
+            print(f"[kvevents] {replica}: replay failed ({e}); index reset")
+            self.indexes[replica].clear()
+            self._sessions[replica].clear()
+            self._last_seq[replica] = None
+        finally:
+            if req is not None:
+                req.close()
+            self._replaying[replica] = False
 
     def stop(self):
         self._running = False
@@ -264,7 +441,15 @@ class L12Index:
             }
 
 
-_l12 = L12Index(REPLICAS)
+_l12 = None  # built in main() once the config (hence REPLICAS) is final
+
+
+def _l12_index():
+    """Lazily build the L1/L2 index against the configured replicas."""
+    global _l12
+    if _l12 is None:
+        _l12 = L12Index(REPLICAS)
+    return _l12
 
 
 _hasher = None
@@ -354,9 +539,9 @@ def pick_replica(token_ids):
           for r in REPLICAS}
 
     # fast path: local L1/L2 index
-    l12 = _l12.count_hits(hash_chunks(token_ids))
+    l12 = _l12_index().count_hits(hash_chunks(token_ids))
     src = "local"
-    if _l12.stats()["batches_seen"] == 0:
+    if _l12_index().stats()["batches_seen"] == 0:
         # cold start: fall back to coordinator lookup
         l12 = lookup_hits_via_coordinator(token_ids)
         src = "coordinator"
@@ -425,7 +610,10 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/stats":
             with _stats_lock:
                 s = dict(STATS)
-            s["l12_index"] = _l12.stats()
+            s["l12_index"] = _l12_index().stats()
+            if _consumer is not None:
+                s["l0_index"] = {r: _consumer.indexes[r].stats()
+                                 for r in REPLICAS}
             self._send(200, json.dumps(s).encode())
         else:
             self._send(404, b'{"error":"not found"}')
@@ -469,8 +657,16 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     import argparse
+    import os
+    import socket
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--config",
+                    default=os.environ.get("INFER_ROUTER_CONFIG"),
+                    help="router config file (YAML or JSON); also settable via "
+                         "the INFER_ROUTER_CONFIG env var. See "
+                         "router.example.yaml. Without it the built-in "
+                         "par-test defaults are used.")
     ap.add_argument("--mode", choices=["coordinator", "kafka"],
                     default="coordinator",
                     help="L1/L2 data plane: 'coordinator' = POST lookup per "
@@ -482,9 +678,11 @@ if __name__ == "__main__":
                     help="consumer group; default infer-router-<POD_NAME> so "
                          "each router replica gets the full stream")
     args = ap.parse_args()
+    if args.config:
+        cfg = load_config(args.config)
+        print(f"[router] config loaded from {args.config}: "
+              f"{len(REPLICAS)} replicas, coordinator {COORDINATOR_URL}")
     if args.kafka_group is None:
-        import os
-        import socket
         # hostNetwork pods share the node hostname; prefer POD_NAME when set
         ident = os.environ.get("POD_NAME") or socket.gethostname()
         args.kafka_group = f"infer-router-{ident}"
@@ -496,7 +694,7 @@ if __name__ == "__main__":
     if args.mode == "kafka":
         _kafka = KafkaEventsConsumer(
             bootstrap_servers=args.kafka_bootstrap,
-            on_batch=_l12.apply_batch,
+            on_batch=_l12_index().apply_batch,
             topic=args.kafka_topic,
             group_id=args.kafka_group,
         )
@@ -505,6 +703,6 @@ if __name__ == "__main__":
     else:
         print("[router] L1/L2 via coordinator directory lookup (POST per request)")
 
-    server = ThreadingHTTPServer(("0.0.0.0", 41120), Handler)
-    print(f"[router] listening on 0.0.0.0:41120 (L0+L1+L2 aware, {args.mode} mode)")
+    server = ThreadingHTTPServer(("0.0.0.0", LISTEN_PORT), Handler)
+    print(f"[router] listening on 0.0.0.0:{LISTEN_PORT} (L0+L1+L2 aware, {args.mode} mode)")
     server.serve_forever()

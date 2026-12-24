@@ -8,6 +8,25 @@ Validated on a 2-replica K8s cluster (LMCache 0.5.7 coordinator/server +
 vLLM 0.31.0 + LMCacheMPConnector, Qwen2.5-3B-Instruct):
 cold 0.92s -> cache-hit 0.35s (2.7x); Kafka local-index mode 0.337s.
 
+## Quick start
+
+```bash
+pip install -r requirements.txt
+
+# point the router at YOUR fleet (edit a copy of the example config)
+cp router.example.yaml router.yaml
+
+# start (default: coordinator pull mode, port 41120)
+./run.sh --config router.yaml
+
+# or: Kafka local-index mode
+./run.sh --config router.yaml --mode kafka
+```
+
+Without `--config`, the built-in par-test defaults are used (also settable
+via the `INFER_ROUTER_CONFIG` env var). Health/stats: `GET :41120/health`,
+`GET :41120/stats`.
+
 ## Three-tier awareness
 
 | Tier | Location | Data plane | Weight |
@@ -57,11 +76,31 @@ Validated on a 2-node cluster: both replicas converged to identical indexes
 (batches_seen=26, entries_seen=22) and made the same routing decision
 (mode=l1, hits={l1: 2, l2: 2}) for the same prompt.
 
+## Install
+
+```bash
+pip install -r requirements.txt
+```
+
+Notes:
+
+- `vllm` and `lmcache` are imported only for `vllm.distributed.kv_events`
+  types and LMCache's `TokenHasher` — no GPU stack is exercised at runtime.
+  Their versions must match the serving stack so `KVEventBatch` msgspec
+  schemas and chunk hashes stay byte-identical across router and servers.
+- Offline/air-gapped K8s: the deploy manifests reuse the vLLM+LMCache
+  serving image (which already ships everything except confluent-kafka) and
+  inject confluent-kafka from a hostPath via `PYTHONPATH` — see
+  `deploy/par_router_deploy_kafka.yaml`.
+
 ## Repository layout
 
 ```
 par_router.py              # the router (ZMQ SUB + Kafka consumer + scoring)
 kafka_events_consumer.py   # Kafka consumer thread (L1/L2 data plane)
+requirements.txt           # pip-installable dependency list
+router.example.yaml        # config template (replicas, coordinator, model)
+run.sh                     # one-shot launcher with dependency check
 deploy/kafka.yaml          # Kafka broker (KRaft single-node, hostNetwork)
 deploy/par_manifest_kafka.yaml   # full stack: coordinator + 2 servers + 2 vLLM (Kafka transport)
 deploy/par_router_pod_kafka.yaml # router pod manifest (single replica)
@@ -85,9 +124,10 @@ kubectl apply -f deploy/par_router_deploy_kafka.yaml
 
 Key prefix-awareness flags (see `deploy/par_manifest_kafka.yaml`):
 
-- vLLM: `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41115"}'`
+- vLLM: `--kv-events-config '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41115","replay_endpoint":"tcp://*:41117"}'`
   (endpoint MUST be `tcp://*:port`; a concrete IP makes ZMQ connect instead of
-  bind and silently fails)
+  bind and silently fails; replay_endpoint enables the publisher's ROUTER
+  socket so the router can recover missed batches after a disconnect)
 - LMCache server: `--coordinator-event-transport kafka
   --coordinator-kafka-bootstrap-servers <broker>:9092` (`--coordinator-url`
   still points at the real coordinator for registration/lookup),
@@ -122,3 +162,9 @@ python validation/l0_e2e.py        # same prompt -> L0 trie hit
   config can deadlock rolling updates (delete it).
 - hostNetwork pod hostname is the node name; use `POD_NAME` (fieldRef
   metadata.name) as the consumer-group suffix to tell replicas apart.
+- L0 eviction tracking: `BlockRemoved` events carry only block hashes, but
+  `BlockStored` events pair each hash with its tokens, so the router keeps a
+  `hash -> trie node` side table and applies removals exactly. PUB frames
+  carry sequence numbers; on a gap the router replays from the publisher's
+  `replay_endpoint` (or resets that replica's index when none is
+  configured) instead of drifting.
