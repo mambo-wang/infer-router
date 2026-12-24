@@ -60,6 +60,9 @@ REPLICAS = {
 }
 
 BLOCK_SIZE = 16
+# Cap replay so a huge retained history cannot stall the consumer thread;
+# the publisher's buffer_steps default is 10_000 batches.
+_MAX_REPLAY_BATCHES = 10_000
 LISTEN_PORT = 41120
 
 
@@ -275,7 +278,21 @@ class KVEventConsumer:
 
     def _handle_batch(self, replica, batch, seq):
         last = self._last_seq[replica]
-        if last is not None and seq != last + 1 and not self._replaying[replica]:
+        if last is None:
+            pass  # first batch after (re)connect: accept as-is
+        elif seq < last:
+            # Engine restarted: its sequence reset to zero. The old index is
+            # invalid (new process, new hashes); start fresh instead of
+            # replaying against a buffer that no longer contains those seqs.
+            print(f"[kvevents] {replica}: engine restart detected "
+                  f"(seq {last}->{seq}); resetting index")
+            self.indexes[replica].clear()
+            self._sessions[replica].clear()
+            self._last_seq[replica] = None
+            self._apply_events(replica, batch.events)
+            self._last_seq[replica] = seq
+            return
+        elif seq != last + 1 and not self._replaying[replica]:
             print(f"[kvevents] {replica}: seq gap {last}->{seq} "
                   f"({seq - last - 1} batches lost)")
             self._recover(replica, last + 1)
@@ -316,26 +333,34 @@ class KVEventConsumer:
             self._last_seq[replica] = None
             return
         self._replaying[replica] = True
-        req = None
+        sock = None
         try:
             ctx = zmq.Context.instance()
-            req = ctx.socket(zmq.REQ)
-            req.setsockopt(zmq.RCVTIMEO, 5000)
-            req.setsockopt(zmq.LINGER, 0)
-            req.connect(replay_ep)
-            req.send(from_seq.to_bytes(8, "big"))
+            # DEALER, not REQ: the publisher's ROUTER streams many replies per
+            # request, and REQ's strict send/recv alternation raises after the
+            # first reply. The empty delimiter frame is required so the ROUTER
+            # sees [identity, "", seq] (3 frames) as it expects.
+            sock = ctx.socket(zmq.DEALER)
+            sock.setsockopt(zmq.IDENTITY, f"router-{replica}".encode())
+            sock.setsockopt(zmq.RCVTIMEO, 5000)
+            sock.setsockopt(zmq.SNDTIMEO, 5000)
+            sock.setsockopt(zmq.LINGER, 0)
+            sock.connect(replay_ep)
+            sock.send(b"", zmq.SNDMORE)
+            sock.send(from_seq.to_bytes(8, "big"))
             # Reset before applying replayed history: the replay stream
             # re-sends every batch since from_seq, including its stores.
             self.indexes[replica].clear()
             self._sessions[replica].clear()
-            while True:
+            applied = 0
+            while applied < _MAX_REPLAY_BATCHES:
                 try:
-                    frames = req.recv_multipart()
+                    frames = sock.recv_multipart()
                 except zmq.Again:
                     print(f"[kvevents] {replica}: replay timed out; index reset")
                     self._last_seq[replica] = None
                     return
-                if len(frames) < 3:
+                if len(frames) < 2:
                     continue
                 seq_bytes, payload = frames[-2], frames[-1]
                 if int.from_bytes(seq_bytes, "big", signed=True) == -1:
@@ -348,15 +373,16 @@ class KVEventConsumer:
                     continue
                 self._last_seq[replica] = seq
                 self._apply_events(replica, batch.events)
-            print(f"[kvevents] {replica}: replay complete")
+                applied += 1
+            print(f"[kvevents] {replica}: replay complete ({applied} batches)")
         except Exception as e:
             print(f"[kvevents] {replica}: replay failed ({e}); index reset")
             self.indexes[replica].clear()
             self._sessions[replica].clear()
             self._last_seq[replica] = None
         finally:
-            if req is not None:
-                req.close()
+            if sock is not None:
+                sock.close()
             self._replaying[replica] = False
 
     def stop(self):
