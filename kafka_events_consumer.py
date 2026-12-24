@@ -24,15 +24,17 @@ class KafkaEventsConsumer:
 
     The consumer group is per-router-deployment (offsets committed), so a
     restarted router resumes from its last position instead of replaying the
-    whole retained history.
+    whole retained history. Pass ``replay_history=True`` to force a full
+    replay from the earliest retained offset instead (index rebuild).
     """
 
     def __init__(self, bootstrap_servers, on_batch, topic=DEFAULT_TOPIC,
-                 group_id=DEFAULT_GROUP):
+                 group_id=DEFAULT_GROUP, replay_history=False):
         self.bootstrap = bootstrap_servers
         self.topic = topic
         self.group_id = group_id
         self.on_batch = on_batch
+        self.replay_history = replay_history
         self._running = True
         self._thread = None
         self.consumed = 0
@@ -43,7 +45,7 @@ class KafkaEventsConsumer:
         self._thread.start()
 
     def _run(self):
-        from confluent_kafka import Consumer
+        from confluent_kafka import Consumer, TopicPartition
         conf = {
             "bootstrap.servers": self.bootstrap,
             "group.id": self.group_id,
@@ -51,16 +53,26 @@ class KafkaEventsConsumer:
             "enable.auto.commit": True,
         }
         consumer = Consumer(conf)
-        consumer.subscribe([self.topic])
+        if self.replay_history:
+            # Ignore committed offsets: assign every partition from its
+            # earliest retained offset so the local index is rebuilt in full.
+            md = consumer.list_topics(self.topic, timeout=10)
+            parts = [TopicPartition(self.topic, p, 0)
+                     for p in sorted(md.topics[self.topic].partitions)]
+            consumer.assign(parts)
+            print(f"[kafka] replaying retained history on {len(parts)} "
+                  f"partition(s) of {self.topic!r}", flush=True)
+        else:
+            consumer.subscribe([self.topic])
         print(f"[kafka] consuming topic {self.topic!r} group {self.group_id!r} "
-              f"from {self.bootstrap}")
+              f"from {self.bootstrap}", flush=True)
         try:
             while self._running:
                 msg = consumer.poll(0.2)
                 if msg is None:
                     continue
                 if msg.error():
-                    print(f"[kafka] error: {msg.error()}")
+                    print(f"[kafka] error: {msg.error()}", flush=True)
                     continue
                 try:
                     payload = json.loads(msg.value())
@@ -68,7 +80,7 @@ class KafkaEventsConsumer:
                         self.on_batch(batch)
                     self.consumed += 1
                 except Exception as e:
-                    print(f"[kafka] parse error: {e}")
+                    print(f"[kafka] parse error: {e}", flush=True)
         finally:
             consumer.close()
 

@@ -572,14 +572,15 @@ def get_tokenizer():
 
 
 def forward(replica, path, body, headers):
+    """POST to a replica; return (status, body).
+
+    Raises URLError when the replica is unreachable (caller fails over).
+    """
     url = REPLICAS[replica]["vllm"] + path
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            return resp.status, resp.read()
-    except urllib.error.HTTPError as e:
-        return e.code, e.read()
+    with urllib.request.urlopen(req, timeout=300) as resp:
+        return resp.status, resp.read()
 
 
 def http_post(url, body, timeout=10):
@@ -651,7 +652,18 @@ class Handler(BaseHTTPRequestHandler):
                 STATS["routed_by_fallback"] += 1
 
         print(f"[router] tokens={len(token_ids)} hits={hits} -> replica {replica} ({mode}, src={src})")
-        status, resp_body = forward(replica, self.path, body, self.headers)
+        # Failover: if the picked replica is unreachable (URLError, e.g.
+        # connection refused / no route), try the remaining replicas in
+        # scoring order before giving up. HTTP errors are returned verbatim.
+        candidates = [replica] + [r for r in REPLICAS if r != replica]
+        status, resp_body = 502, b'{"error":"all replicas unreachable"}'
+        for r in candidates:
+            try:
+                status, resp_body = forward(r, self.path, body, self.headers)
+                break
+            except urllib.error.URLError as e:
+                print(f"[router] forward to {r} failed ({e}); failing over")
+                continue
         self._send(status, resp_body)
 
 
@@ -659,6 +671,11 @@ if __name__ == "__main__":
     import argparse
     import os
     import socket
+
+    # K8s pipes stdout with full buffering; flush so kubectl logs shows
+    # routing decisions in real time.
+    import functools
+    print = functools.partial(print, flush=True)  # noqa: A001
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--config",
@@ -677,6 +694,10 @@ if __name__ == "__main__":
     ap.add_argument("--kafka-group", default=None,
                     help="consumer group; default infer-router-<POD_NAME> so "
                          "each router replica gets the full stream")
+    ap.add_argument("--kafka-replay", action="store_true",
+                    help="rebuild the local index by replaying the topic's "
+                         "retained history from the earliest offset "
+                         "(ignores committed group offsets)")
     args = ap.parse_args()
     if args.config:
         cfg = load_config(args.config)
@@ -697,6 +718,7 @@ if __name__ == "__main__":
             on_batch=_l12_index().apply_batch,
             topic=args.kafka_topic,
             group_id=args.kafka_group,
+            replay_history=args.kafka_replay,
         )
         _kafka.start()
         print(f"[router] L1/L2 via Kafka topic {args.kafka_topic!r}")

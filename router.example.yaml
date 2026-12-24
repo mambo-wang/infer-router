@@ -1,0 +1,40 @@
+# infer-router configuration (YAML; JSON also accepted).
+# Copy to router.yaml, edit, then start with:
+#   ./run.sh --config router.yaml
+# or
+#   python par_router.py --config router.yaml
+# Every key is optional; the built-in par-test defaults are used otherwise.
+
+# LMCache coordinator base URL (registration + /directory/lookup fallback).
+coordinator_url: "http://172.53.200.66:41100"
+
+# Tokenizer source for the served model. The chat template must match what
+# the vLLM replicas serve, or prefix hits will be miscounted.
+model_name: "/home/linseer/offline/model/Qwen2.5-3B-Instruct"
+
+# Router HTTP listen port (default 41120).
+listen_port: 41120
+
+# vLLM block size (must match the replicas' --block-size; default 16).
+block_size: 16
+
+# One entry per vLLM replica. Required fields per replica:
+#   vllm:            base URL of the vLLM OpenAI server
+#   ip:              node IP (matches coordinator /instances entries)
+#   kvevents:        vLLM kv-events ZMQ PUB endpoint (tcp://<ip>:<port>)
+#   kvevents_replay: optional replay endpoint for gap recovery
+#                    (tcp://<ip>:<port>); omit if the publisher has none
+#   instance:        LMCache server --instance-id serving this replica
+replicas:
+  a:
+    vllm: "http://172.53.200.66:41110"
+    ip: "172.53.200.66"
+    kvevents: "tcp://172.53.200.66:41115"
+    kvevents_replay: "tcp://172.53.200.66:41117"
+    instance: "par-server-a"
+  b:
+    vllm: "http://172.53.3.98:41111"
+    ip: "172.53.3.98"
+    kvevents: "tcp://172.53.3.98:41116"
+    kvevents_replay: "tcp://172.53.3.98:41118"
+    instance: "par-server-b"

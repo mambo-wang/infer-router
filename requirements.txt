@@ -1,0 +1,24 @@
+# infer-router dependencies
+#
+# Two install paths:
+#   1. pip install -r requirements.txt   (online host)
+#   2. Offline K8s: reuse the vLLM+LMCache serving image (already ships
+#      msgspec/pyzmq/transformers/vllm/lmcache) and inject confluent-kafka
+#      via a hostPath + PYTHONPATH — see deploy/par_router_deploy_kafka.yaml.
+
+# --- router core ---
+msgspec>=0.18          # typed decode of vLLM KVEventBatch (msgpack)
+pyzmq>=25.0            # ZMQ SUB to vLLM kv-events publishers
+confluent-kafka>=2.0   # L1/L2 data plane: consumes lmcache-cache-events topic
+                     # (wheel bundles librdkafka; no system deps)
+
+# --- type/tool imports only (no GPU stack needed at runtime) ---
+# The router imports vllm.distributed.kv_events types and LMCache's
+# TokenHasher. Full installs are heavy (CUDA); for a router-only host a
+# CPU wheel is enough. Versions must match the serving stack so the
+# msgspec schemas and chunk hashes stay byte-identical.
+vllm>=0.31.0
+lmcache>=0.5.7
+
+# --- tokenizer (chat template must match the served model) ---
+transformers>=4.45
