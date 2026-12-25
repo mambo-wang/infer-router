@@ -1,0 +1,18 @@
+# 2-replica fleet (200.66 cluster only): exclude the PD decode instance d.
+coordinator_url: http://172.53.200.66:41100
+model_name: /home/linseer/offline/model/Qwen2.5-3B-Instruct
+listen_port: 41120
+block_size: 16
+replicas:
+  a:
+    vllm: http://172.53.200.66:41110
+    ip: 172.53.200.66
+    kvevents: tcp://172.53.200.66:41115
+    kvevents_replay: tcp://172.53.200.66:41117
+    instance: par-server-a
+  b:
+    vllm: http://172.53.3.98:41111
+    ip: 172.53.3.98
+    kvevents: tcp://172.53.3.98:41116
+    kvevents_replay: tcp://172.53.3.98:41118
+    instance: par-server-b

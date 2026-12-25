@@ -581,14 +581,12 @@ def lookup_hits_via_coordinator(token_ids):
 # Routing decision
 # ---------------------------------------------------------------------------
 
-FALLBACK = ["a", "b"]  # prefill round-robin fallback (decode excluded)
-
 _stats_lock = threading.Lock()
 STATS = {
     "total": 0,
     "routed_by_cache": 0,
     "routed_by_fallback": 0,
-    "per_replica": {"a": 0, "b": 0},
+    "per_replica": {},
     "last_hits": {"a": {"l0": 0, "l1": 0, "l2": 0}, "b": {"l0": 0, "l1": 0, "l2": 0}},
     "last_mode": "none",
     "l12_source": "none",  # "local" | "coordinator" | "none"
@@ -618,15 +616,20 @@ def pick_replica(token_ids):
         src = "coordinator"
 
     hits = {r: {"l0": l0[r], **l12[r]} for r in pool}
+    if POLICY == "round_robin":
+        # baseline: bypass L0/L1/L2 scoring, pure round-robin over the pool
+        with _stats_lock:
+            STATS["rr"] = (STATS.get("rr", 0) + 1) % len(pool)
+        return list(pool)[STATS["rr"]], hits, "round_robin", src
     sc = score(hits)
     best = max(sc, key=lambda r: sc[r])
     if sc[best] > 0:
         mode = "l0" if hits[best]["l0"] > 0 else ("l1" if hits[best]["l1"] > 0 else "l2")
         return best, hits, mode, src
     with _stats_lock:
-        STATS["rr"] = (STATS.get("rr", 0) + 1) % len(FALLBACK)
+        STATS["rr"] = (STATS.get("rr", 0) + 1) % len(pool)
         idx = STATS["rr"]
-    return FALLBACK[idx], hits, "fallback", src
+    return list(pool)[idx], hits, "fallback", src
 
 
 _tokenizer = None
@@ -685,7 +688,12 @@ def http_post(url, body, timeout=10):
 # ---------------------------------------------------------------------------
 
 PD_DECODE = None  # decode replica name, set from --pd-decode in main()
-PD_ROUND_ROBIN = False  # --pd-round-robin: bypass L0/L1/L2 scoring, pure round-robin P choice
+POLICY = "cache_aware"  # --policy: cache_aware | round_robin (A/B baseline)
+
+
+def _prefill_pool():
+    """Routable replicas: all configured ones except the PD decode instance."""
+    return [r for r in REPLICAS if r != PD_DECODE]
 
 
 def pd_two_stage(req, token_ids, path, body):
@@ -696,14 +704,10 @@ def pd_two_stage(req, token_ids, path, body):
     over to the next P candidate; a stage-2 failure is returned verbatim
     (the KV is already at D's peer, retrying elsewhere wastes the prefill).
     """
+    # P selection honors --policy; the round_robin override lives inside
+    # pick_replica, shared with the plain routing path.
     p, hits, mode, src = pick_replica(token_ids)
-    if PD_ROUND_ROBIN:
-        # baseline: ignore cache awareness, pure round-robin over the pool
-        with _stats_lock:
-            STATS["rr"] = (STATS.get("rr", 0) + 1) % len(FALLBACK)
-        p = FALLBACK[STATS["rr"]]
-        mode, src = "round_robin", "none"
-    candidates = [p] + [r for r in REPLICAS if r != p and r != PD_DECODE]
+    candidates = [p] + [r for r in _prefill_pool() if r != p]
 
     stage1 = dict(req)
     stage1["max_tokens"] = 1
@@ -803,7 +807,7 @@ class Handler(BaseHTTPRequestHandler):
         replica, hits, mode, src = pick_replica(token_ids)
         with _stats_lock:
             STATS["total"] += 1
-            STATS["per_replica"][replica] += 1
+            STATS["per_replica"][replica] = STATS["per_replica"].get(replica, 0) + 1
             STATS["last_hits"] = hits
             STATS["last_mode"] = mode
             STATS["l12_source"] = src
@@ -873,11 +877,13 @@ if __name__ == "__main__":
     ap.add_argument("--pd-decode", default=None, metavar="REPLICA",
                     help="enable PD disaggregation: the named replica acts as "
                          "the decode instance; all other replicas form the "
-                         "prefill pool selected by L0/L1/L2 scoring")
-    ap.add_argument("--pd-round-robin", action="store_true",
-                    help="with --pd-decode: bypass L0/L1/L2 scoring and pick "
-                         "the prefill instance round-robin (baseline for "
-                         "cache-awareness A/B comparisons)")
+                         "prefill pool selected by --policy")
+    ap.add_argument("--policy", choices=["cache_aware", "round_robin"],
+                    default="cache_aware",
+                    help="replica (or prefill-P) selection strategy: "
+                         "'cache_aware' = L0/L1/L2 scoring (default), "
+                         "'round_robin' = pure round-robin baseline for "
+                         "A/B comparisons. Works with and without --pd-decode.")
     args = ap.parse_args()
     if args.config:
         cfg = load_config(args.config)
@@ -888,15 +894,15 @@ if __name__ == "__main__":
         ident = os.environ.get("POD_NAME") or socket.gethostname()
         args.kafka_group = f"infer-router-{ident}"
 
+    POLICY = args.policy
     if args.pd_decode:
         if args.pd_decode not in REPLICAS:
             raise SystemExit(f"--pd-decode {args.pd_decode!r} is not a configured replica")
         PD_DECODE = args.pd_decode
-        if args.pd_round_robin:
-            PD_ROUND_ROBIN = True
         print(f"[router] PD mode: decode={PD_DECODE}, prefill pool="
-              f"{[r for r in REPLICAS if r != PD_DECODE]}"
-              f"{', P selection=round_robin (baseline)' if args.pd_round_robin else ', P selection=L0/L1/L2 scoring'}")
+              f"{[r for r in REPLICAS if r != PD_DECODE]}")
+    print(f"[router] replica selection policy={POLICY}"
+          f"{' (baseline)' if POLICY == 'round_robin' else ''}")
 
     refresh_instance_map()
     _consumer = KVEventConsumer(REPLICAS)
