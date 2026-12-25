@@ -1,0 +1,175 @@
+# PD disaggregation: decode instance on 9.169 (r4900-20769)
+# vllm-d: kv_consumer via MultiConnector[NixlConnector, LMCacheMPConnector]
+# lmcache-server-d: local L1/L2 for the decode instance
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: lmcache-server-d
+  namespace: par-test
+spec:
+  selector:
+    app: lmcache-server-d
+  ports:
+    - name: mq
+      port: 41125
+      targetPort: 41125
+    - name: http
+      port: 41126
+      targetPort: 41126
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: lmcache-server-d
+  namespace: par-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: lmcache-server-d
+  template:
+    metadata:
+      labels:
+        app: lmcache-server-d
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: r4900-20769
+      hostNetwork: true
+      hostIPC: true
+      runtimeClassName: nvidia
+      containers:
+        - name: server
+          image: 172.53.200.66:30003/ai/lmcache-phoenix:v0.5.7-phx1-nixl
+          command: ["lmcache", "server"]
+          args:
+            - --host
+            - "0.0.0.0"
+            - --port
+            - "41125"
+            - --http-port
+            - "41126"
+            - --l1-size-gb
+            - "2.0"
+            - --eviction-policy
+            - LRU
+            - --chunk-size
+            - "256"
+            - --instance-id
+            - par-server-d
+            - --coordinator-url
+            - http://172.53.200.66:41100
+            - --coordinator-event-reporting
+            - --coordinator-event-transport
+            - kafka
+            - --coordinator-kafka-bootstrap-servers
+            - 172.53.200.66:9092
+            - --l2-adapter
+            - '{"type":"fs_native","base_path":"/var/lib/gpustack/cache/par-test/l2-d","max_capacity_gb":60,"eviction":{"eviction_policy":"LRU"}}'
+          ports:
+            - containerPort: 41125
+            - containerPort: 41126
+          env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: PYTHONPATH
+              value: /opt/kafka-libs
+          volumeMounts:
+            - name: kafka-libs
+              mountPath: /opt/kafka-libs
+              readOnly: true
+            - name: cache
+              mountPath: /var/lib/gpustack/cache
+            - name: shm
+              mountPath: /dev/shm
+          resources:
+            requests:
+              cpu: "2"
+              memory: 8Gi
+            limits:
+              cpu: "8"
+              memory: 16Gi
+          securityContext:
+            privileged: true
+      volumes:
+        - name: kafka-libs
+          hostPath:
+            path: /home/linseer/kafka-libs
+            type: Directory
+        - name: cache
+          hostPath:
+            path: /var/lib/gpustack/cache
+            type: DirectoryOrCreate
+        - name: shm
+          hostPath:
+            path: /dev/shm
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: vllm-d
+  namespace: par-test
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: vllm-d
+  template:
+    metadata:
+      labels:
+        app: vllm-d
+    spec:
+      nodeSelector:
+        kubernetes.io/hostname: r4900-20769
+      hostNetwork: true
+      hostIPC: true
+      containers:
+        - name: vllm
+          image: 172.53.200.66:30003/library/vllm-lmcache:0.31.0-cu13-lmc054-mc0314-router-lmc057v2
+          command: ["vllm", "serve"]
+          args:
+            - /home/linseer/phoenix-run/models/Qwen2.5-3B-Instruct
+            - --port
+            - "41130"
+            - --max-model-len
+            - "8192"
+            - --gpu-memory-utilization
+            - "0.35"
+            - --served-model-name
+            - qwen2.5-3b
+            - --enable-prefix-caching
+            - --kv-transfer-config
+            - '{"kv_connector":"MultiConnector","kv_role":"kv_consumer","kv_connector_extra_config":{"connectors":[{"kv_connector":"NixlConnector","kv_role":"kv_consumer","kv_load_failure_policy":"fail"},{"kv_connector":"LMCacheMPConnector","kv_role":"kv_both","kv_connector_extra_config":{"lmcache.mp.host":"tcp://172.30.9.169","lmcache.mp.port":41125,"lmcache.mp.mp_transfer_mode":"auto"}}]}}'
+            - --kv-events-config
+            - '{"enable_kv_cache_events":true,"publisher":"zmq","endpoint":"tcp://*:41135","replay_endpoint":"tcp://*:41136"}'
+          ports:
+            - containerPort: 41130
+          env:
+            - name: HF_HUB_OFFLINE
+              value: "1"
+            - name: VLLM_NIXL_SIDE_CHANNEL_HOST
+              value: "172.30.9.169"
+            - name: VLLM_NIXL_SIDE_CHANNEL_PORT
+              value: "41137"
+            - name: UCX_NET_DEVICES
+              value: all
+          volumeMounts:
+            - name: models
+              mountPath: /home/linseer/phoenix-run/models
+              readOnly: true
+            - name: shm
+              mountPath: /dev/shm
+          resources:
+            requests:
+              cpu: "4"
+              memory: 16Gi
+            limits:
+              cpu: "16"
+              memory: 32Gi
+      volumes:
+        - name: models
+          hostPath:
+            path: /home/linseer/phoenix-run/models
+        - name: shm
+          hostPath:
+            path: /dev/shm

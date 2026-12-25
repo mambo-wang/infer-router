@@ -58,6 +58,15 @@ REPLICAS = {
         "kvevents_replay": "tcp://172.53.3.98:41118",
         "instance": "par-server-b",
     },
+    # PD decode instance (9.169). Only used as the stage-2 target when
+    # --pd-decode d is given; excluded from prefill scoring otherwise.
+    "d": {
+        "vllm": "http://172.30.9.169:41130",
+        "ip": "172.30.9.169",
+        "kvevents": "tcp://172.30.9.169:41135",
+        "kvevents_replay": "tcp://172.30.9.169:41136",
+        "instance": "par-server-d",
+    },
 }
 
 BLOCK_SIZE = 16
@@ -572,7 +581,7 @@ def lookup_hits_via_coordinator(token_ids):
 # Routing decision
 # ---------------------------------------------------------------------------
 
-FALLBACK = ["a", "b"]
+FALLBACK = ["a", "b"]  # prefill round-robin fallback (decode excluded)
 
 _stats_lock = threading.Lock()
 STATS = {
@@ -583,6 +592,7 @@ STATS = {
     "last_hits": {"a": {"l0": 0, "l1": 0, "l2": 0}, "b": {"l0": 0, "l1": 0, "l2": 0}},
     "last_mode": "none",
     "l12_source": "none",  # "local" | "coordinator" | "none"
+    "pd_prefill_per_replica": {},
 }
 
 _consumer = None
@@ -594,9 +604,10 @@ def score(hits):
 
 
 def pick_replica(token_ids):
-    """Return (replica, hits, mode, source)."""
+    """Return (replica, hits, mode, source). Excludes the PD decode replica."""
+    pool = {r: cfg for r, cfg in REPLICAS.items() if r != PD_DECODE}
     l0 = {r: _consumer.indexes[r].count_hits(token_ids, BLOCK_SIZE) if _consumer else 0
-          for r in REPLICAS}
+          for r in pool}
 
     # fast path: local L1/L2 index
     l12 = _l12_index().count_hits(hash_chunks(token_ids))
@@ -606,7 +617,7 @@ def pick_replica(token_ids):
         l12 = lookup_hits_via_coordinator(token_ids)
         src = "coordinator"
 
-    hits = {r: {"l0": l0[r], **l12[r]} for r in REPLICAS}
+    hits = {r: {"l0": l0[r], **l12[r]} for r in pool}
     sc = score(hits)
     best = max(sc, key=lambda r: sc[r])
     if sc[best] > 0:
@@ -636,7 +647,14 @@ def forward(replica, path, body, headers):
 
     Raises URLError when the replica is unreachable (caller fails over).
     """
-    url = REPLICAS[replica]["vllm"] + path
+    return forward_url(REPLICAS[replica]["vllm"] + path, body)
+
+
+def forward_url(url, body):
+    """POST a JSON body to an absolute URL; return (status, body).
+
+    Raises URLError when the target is unreachable (caller fails over).
+    """
     req = urllib.request.Request(url, data=body, method="POST",
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=300) as resp:
@@ -648,6 +666,85 @@ def http_post(url, body, timeout=10):
                                  headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.status, resp.read()
+
+
+# ---------------------------------------------------------------------------
+# PD disaggregation: two-stage orchestration with prefix-aware P selection.
+#
+# Protocol (vLLM 0.31 NIXL pull mode, verified against pull_scheduler.py):
+#   Stage 1 (prefill): POST to the picked P with kv_transfer_params =
+#     {"do_remote_decode": true} and max_tokens=1. The "decode" flag tells the
+#     P-side scheduler to expose its blocks after prefill; P returns its own
+#     kv_transfer_params (remote_engine_id/remote_request_id/remote_host/
+#     remote_port/remote_block_ids/do_remote_prefill=true/...) in the
+#     response body. (Sending do_remote_prefill to P instead crashes it:
+#     update_state_after_alloc asserts num_external_tokens == 0.)
+#   Stage 2 (decode): POST the original request to D with the P-reported
+#     params as kv_transfer_params. D's NixlConnector sees do_remote_prefill
+#     plus the remote_* fields and pulls the KV from P over NIXL.
+# ---------------------------------------------------------------------------
+
+PD_DECODE = None  # decode replica name, set from --pd-decode in main()
+PD_ROUND_ROBIN = False  # --pd-round-robin: bypass L0/L1/L2 scoring, pure round-robin P choice
+
+
+def pd_two_stage(req, token_ids, path, body):
+    """Run the PD two-stage flow; return (status, response_body, p_replica).
+
+    P selection reuses the L0/L1/L2 scoring; ties and zero-score requests
+    fall back to round-robin over the prefill pool. Stage-1 failures fail
+    over to the next P candidate; a stage-2 failure is returned verbatim
+    (the KV is already at D's peer, retrying elsewhere wastes the prefill).
+    """
+    p, hits, mode, src = pick_replica(token_ids)
+    if PD_ROUND_ROBIN:
+        # baseline: ignore cache awareness, pure round-robin over the pool
+        with _stats_lock:
+            STATS["rr"] = (STATS.get("rr", 0) + 1) % len(FALLBACK)
+        p = FALLBACK[STATS["rr"]]
+        mode, src = "round_robin", "none"
+    candidates = [p] + [r for r in REPLICAS if r != p and r != PD_DECODE]
+
+    stage1 = dict(req)
+    stage1["max_tokens"] = 1
+    stage1["stream"] = False
+    stage1["kv_transfer_params"] = {"do_remote_decode": True}
+    s1_body = json.dumps(stage1).encode()
+
+    for r in candidates:
+        try:
+            status, resp = forward(r, path, s1_body, None)
+        except urllib.error.URLError as e:
+            print(f"[pd] stage-1 P {r} unreachable ({e}); next candidate")
+            continue
+        if status != 200:
+            print(f"[pd] stage-1 P {r} returned {status}; next candidate")
+            continue
+        try:
+            s1 = json.loads(resp)
+        except Exception:
+            print(f"[pd] stage-1 P {r} response not JSON; next candidate")
+            continue
+        kvt = (s1.get("kv_transfer_params")
+               or s1.get("choices", [{}])[0].get("kv_transfer_params"))
+        if not kvt:
+            # P could not expose its KV (e.g. prompt shorter than one block);
+            # decode must recompute. Still send to D so the request completes.
+            print(f"[pd] stage-1 P {r} returned no kv_transfer_params; "
+                  f"decode will recompute")
+            kvt = {}
+        stage2 = dict(req)
+        if kvt:
+            stage2["kv_transfer_params"] = kvt
+        try:
+            status, resp = forward(PD_DECODE, path, json.dumps(stage2).encode(), None)
+        except urllib.error.URLError as e:
+            print(f"[pd] stage-2 decode {PD_DECODE} unreachable ({e})")
+            return 502, b'{"error":"decode instance unreachable"}', r
+        print(f"[pd] P={r} ({mode}, src={src}) hits={hits} -> D={PD_DECODE} "
+              f"[stage2 {status}]")
+        return status, resp, r
+    return 502, b'{"error":"all prefill instances unreachable"}', None
 
 
 # ---------------------------------------------------------------------------
@@ -716,6 +813,17 @@ class Handler(BaseHTTPRequestHandler):
                 STATS["routed_by_fallback"] += 1
 
         print(f"[router] tokens={len(token_ids)} hits={hits} -> replica {replica} ({mode}, src={src})")
+
+        if PD_DECODE is not None:
+            # PD mode: two-stage orchestration with prefix-aware P choice.
+            status, resp_body, p = pd_two_stage(req, token_ids, self.path, body)
+            with _stats_lock:
+                if p is not None:
+                    STATS["pd_prefill_per_replica"][p] = (
+                        STATS["pd_prefill_per_replica"].get(p, 0) + 1)
+            self._send(status, resp_body)
+            return
+
         # Failover: if the picked replica is unreachable (URLError, e.g.
         # connection refused / no route), try the remaining replicas in
         # scoring order before giving up. HTTP errors are returned verbatim.
@@ -762,6 +870,14 @@ if __name__ == "__main__":
                     help="rebuild the local index by replaying the topic's "
                          "retained history from the earliest offset "
                          "(ignores committed group offsets)")
+    ap.add_argument("--pd-decode", default=None, metavar="REPLICA",
+                    help="enable PD disaggregation: the named replica acts as "
+                         "the decode instance; all other replicas form the "
+                         "prefill pool selected by L0/L1/L2 scoring")
+    ap.add_argument("--pd-round-robin", action="store_true",
+                    help="with --pd-decode: bypass L0/L1/L2 scoring and pick "
+                         "the prefill instance round-robin (baseline for "
+                         "cache-awareness A/B comparisons)")
     args = ap.parse_args()
     if args.config:
         cfg = load_config(args.config)
@@ -771,6 +887,16 @@ if __name__ == "__main__":
         # hostNetwork pods share the node hostname; prefer POD_NAME when set
         ident = os.environ.get("POD_NAME") or socket.gethostname()
         args.kafka_group = f"infer-router-{ident}"
+
+    if args.pd_decode:
+        if args.pd_decode not in REPLICAS:
+            raise SystemExit(f"--pd-decode {args.pd_decode!r} is not a configured replica")
+        PD_DECODE = args.pd_decode
+        if args.pd_round_robin:
+            PD_ROUND_ROBIN = True
+        print(f"[router] PD mode: decode={PD_DECODE}, prefill pool="
+              f"{[r for r in REPLICAS if r != PD_DECODE]}"
+              f"{', P selection=round_robin (baseline)' if args.pd_round_robin else ', P selection=L0/L1/L2 scoring'}")
 
     refresh_instance_map()
     _consumer = KVEventConsumer(REPLICAS)
